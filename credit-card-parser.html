@@ -1,0 +1,669 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Credit Card Statement Parser</title>
+  
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+</head>
+<body>
+  <div id="root"></div>
+
+  <script type="text/babel">
+    // 1. Get React's functions from the global 'React' object
+    const { useState, useEffect } = React;
+
+    // 2. NO MORE ICON IMPORT (This was the problem)
+
+    const CreditCardParser = () => {
+      const [files, setFiles] = useState([]);
+      const [parsing, setParsing] = useState(false);
+      const [results, setResults] = useState([]);
+      const [error, setError] = useState('');
+      const [tesseractLoaded, setTesseractLoaded] = useState(false);
+      const [currentProgress, setCurrentProgress] = useState('');
+
+      // Load Tesseract.js and PDF.js on mount
+      useEffect(() => {
+        // Load PDF.js
+        const pdfScript = document.createElement('script');
+        pdfScript.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+        pdfScript.async = true;
+        document.head.appendChild(pdfScript);
+
+        // Load Tesseract.js for OCR
+        const tesseractScript = document.createElement('script');
+        tesseractScript.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@4/dist/tesseract.min.js';
+        tesseractScript.async = true;
+        tesseractScript.onload = () => setTesseractLoaded(true);
+        document.head.appendChild(tesseractScript);
+
+        return () => {
+          document.head.removeChild(pdfScript);
+          document.head.removeChild(tesseractScript);
+        };
+      }, []);
+
+      const SUPPORTED_ISSUERS = [
+        'American Express',
+        'Chase',
+        'Citi',
+        'Capital One',
+        'Discover'
+      ];
+
+      const handleFileUpload = (e) => {
+        const uploadedFiles = Array.from(e.target.files);
+        setFiles(prev => [...prev, ...uploadedFiles]);
+        setError('');
+      };
+
+      const removeFile = (index) => {
+        setFiles(prev => prev.filter((_, i) => i !== index));
+      };
+
+      // Convert PDF page to image for OCR
+      const pdfPageToImage = async (page, scale = 2) => {
+        const viewport = page.getViewport({ scale });
+        const canvas = document.createElement('canvas');
+        const context = canvas.getContext('2d');
+        canvas.height = viewport.height;
+        canvas.width = viewport.width;
+
+        await page.render({
+          canvasContext: context,
+          viewport: viewport
+        }).promise;
+
+        return canvas.toDataURL('image/png');
+      };
+
+      // OCR using Tesseract.js
+      const performOCR = async (imageData, fileName) => {
+        if (!tesseractLoaded || !window.Tesseract) {
+          throw new Error('OCR library not loaded');
+        }
+
+        setCurrentProgress(`Performing OCR on ${fileName}...`);
+
+        const worker = await window.Tesseract.createWorker({
+          logger: m => {
+            if (m.status === 'recognizing text') {
+              setCurrentProgress(`OCR Progress: ${Math.round(m.progress * 100)}%`);
+            }
+          }
+        });
+
+        await worker.loadLanguage('eng');
+        await worker.initialize('eng');
+        
+        const { data: { text } } = await worker.recognize(imageData);
+        await worker.terminate();
+
+        return text;
+      };
+
+      const extractTextFromPDF = async (file) => {
+        return new Promise(async (resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = async (e) => {
+            try {
+              const typedArray = new Uint8Array(e.target.result);
+              
+              const pdfjsLib = window['pdfjs-dist/build/pdf'];
+              if (!pdfjsLib) {
+                reject(new Error('PDF.js not loaded'));
+                return;
+              }
+
+              pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+              
+              const pdf = await pdfjsLib.getDocument(typedArray).promise;
+              let fullText = '';
+              let needsOCR = false;
+              
+              setCurrentProgress(`Extracting text from ${file.name}...`);
+              
+              // Try text extraction first
+              for (let i = 1; i <= Math.min(pdf.numPages, 3); i++) {
+                const page = await pdf.getPage(i);
+                const textContent = await page.getTextContent();
+                const pageText = textContent.items.map(item => item.str).join(' ');
+                fullText += pageText + '\n';
+              }
+              
+              // If extracted text is too short, use OCR
+              if (fullText.trim().length < 100) {
+                needsOCR = true;
+                fullText = '';
+                
+                setCurrentProgress(`Document appears to be scanned. Starting OCR...`);
+                
+                // Process first 3 pages with OCR
+                for (let i = 1; i <= Math.min(pdf.numPages, 3); i++) {
+                  const page = await pdf.getPage(i);
+                  const imageData = await pdfPageToImage(page);
+                  const ocrText = await performOCR(imageData, file.name);
+                  fullText += ocrText + '\n';
+                }
+              }
+              
+              resolve({ text: fullText, usedOCR: needsOCR });
+            } catch (err) {
+              reject(err);
+            }
+          };
+          reader.onerror = reject;
+          reader.readAsArrayBuffer(file);
+        });
+      };
+
+      const detectIssuer = (text) => {
+        const textLower = text.toLowerCase();
+        
+        if (textLower.includes('american express') || textLower.includes('amex')) {
+          return 'American Express';
+        } else if (textLower.includes('jpmorgan chase') || textLower.includes('chase bank') || textLower.includes('chase card')) {
+          return 'Chase';
+        } else if (textLower.includes('citibank') || textLower.includes('citi card') || textLower.includes('citicorp')) {
+          return 'Citi';
+        } else if (textLower.includes('capital one')) {
+          return 'Capital One';
+        } else if (textLower.includes('discover card') || textLower.includes('discover bank') || textLower.includes('discover it')) {
+          return 'Discover';
+        }
+        
+        return 'Unknown';
+      };
+
+      const extractCardLastFourDigits = (text) => {
+        const patterns = [
+          /account\s*(?:ending|number)?\s*[#:]?\s*(?:x+|•+|\*+)?(\d{4})/i,
+          /card\s*(?:ending|number)?\s*[#:]?\s*(?:x+|•+|\*+)?(\d{4})/i,
+          /(?:x{12}|•{12}|\*{12}|x{4}\s*x{4}\s*x{4}\s*)(\d{4})/i,
+          /ending\s+in\s+(\d{4})/i,
+          /\*+\s*(\d{4})/,
+          /card\s+no[.:]?\s*[x*•]+\s*(\d{4})/i,
+          /acct[.:]?\s*[x*•]+\s*(\d{4})/i
+        ];
+        
+        for (const pattern of patterns) {
+          const match = text.match(pattern);
+          if (match) return match[1];
+        }
+        return 'Not found';
+      };
+
+      const extractBillingCycle = (text) => {
+        const patterns = [
+          /statement\s+(?:period|date|cycle)[:\s]+(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\s*(?:to|-|through)\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})/i,
+          /billing\s+(?:period|cycle)[:\s]+(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\s*(?:to|-|through)\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})/i,
+          /(\w+\s+\d{1,2},\s+\d{4})\s*(?:to|-|through)\s*(\w+\s+\d{1,2},\s+\d{4})/i,
+          /period[:\s]+(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\s*-\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})/i,
+          /from\s+(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\s+to\s+(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})/i
+        ];
+        
+        for (const pattern of patterns) {
+          const match = text.match(pattern);
+          if (match) return `${match[1]} to ${match[2]}`;
+        }
+        return 'Not found';
+      };
+
+      const extractPaymentDueDate = (text) => {
+        const patterns = [
+          /payment\s+due\s+(?:date|by)[:\s]+(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})/i,
+          /due\s+date[:\s]+(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})/i,
+          /pay\s+by[:\s]+(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})/i,
+          /payment\s+due[:\s]+(\w+\s+\d{1,2},\s+\d{4})/i,
+          /please\s+pay\s+by[:\s]+(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})/i
+        ];
+        
+        for (const pattern of patterns) {
+          const match = text.match(pattern);
+          if (match) return match[1];
+        }
+        return 'Not found';
+      };
+
+      const extractTotalBalance = (text) => {
+        const patterns = [
+          /new\s+balance[:\s]+\$?\s*([\d,]+\.\d{2})/i,
+          /total\s+(?:amount\s+)?(?:due|balance)[:\s]+\$?\s*([\d,]+\.\d{2})/i,
+          /balance\s+due[:\s]+\$?\s*([\d,]+\.\d{2})/i,
+          /amount\s+due[:\s]+\$?\s*([\d,]+\.\d{2})/i,
+          /closing\s+balance[:\s]+\$?\s*([\d,]+\.\d{2})/i,
+          /total\s+balance[:\s]+\$?\s*([\d,]+\.\d{2})/i,
+          /you\s+owe[:\s]+\$?\s*([\d,]+\.\d{2})/i
+        ];
+        
+        for (const pattern of patterns) {
+          const match = text.match(pattern);
+          if (match) return `$${match[1]}`;
+        }
+        return 'Not found';
+      };
+
+      const extractCardVariant = (text) => {
+        const variants = [
+          'Platinum', 'Gold', 'Blue', 'Sapphire', 'Reserve', 
+          'Preferred', 'Freedom', 'Venture', 'Quicksilver',
+          'It', 'Double Cash', 'Cash Back', 'Rewards',
+          'Premier', 'Prestige', 'Green', 'Delta', 'Hilton',
+          'Unlimited', 'Business', 'Student'
+        ];
+        
+        for (const variant of variants) {
+          if (text.match(new RegExp(variant, 'i'))) {
+            return variant;
+          }
+        }
+        return 'Standard';
+      };
+
+      const parseStatement = async (file) => {
+        try {
+          const { text, usedOCR } = await extractTextFromPDF(file);
+          
+          const issuer = detectIssuer(text);
+          const cardLastFour = extractCardLastFourDigits(text);
+          const billingCycle = extractBillingCycle(text);
+          const paymentDueDate = extractPaymentDueDate(text);
+          const totalBalance = extractTotalBalance(text);
+          const cardVariant = extractCardVariant(text);
+          
+          return {
+            fileName: file.name,
+            issuer,
+            cardVariant,
+            cardLastFour,
+            billingCycle,
+            paymentDueDate,
+            totalBalance,
+            usedOCR,
+            success: issuer !== 'Unknown'
+          };
+        } catch (err) {
+          return {
+            fileName: file.name,
+            error: err.message,
+            success: false
+          };
+        }
+      };
+
+      const handleParse = async () => {
+        if (files.length === 0) {
+          setError('Please upload at least one PDF file');
+          return;
+        }
+
+        if (!tesseractLoaded) {
+          setError('OCR library still loading... Please wait a moment and try again.');
+          return;
+        }
+
+        setParsing(true);
+        setError('');
+        setCurrentProgress('');
+        
+        try {
+          const parsedResults = [];
+          for (const file of files) {
+            const result = await parseStatement(file);
+            parsedResults.push(result);
+          }
+          setResults(parsedResults);
+          setCurrentProgress('');
+        } catch (err) {
+          setError('Error parsing statements: ' + err.message);
+        } finally {
+          setParsing(false);
+        }
+      };
+
+      const exportResults = () => {
+        const csv = [
+          ['File Name', 'Issuer', 'Card Variant', 'Last 4 Digits', 'Billing Cycle', 'Payment Due Date', 'Total Balance', 'Used OCR'],
+          ...results.map(r => [
+            r.fileName,
+            r.issuer || 'Error',
+            r.cardVariant || '-',
+            r.cardLastFour || '-',
+            r.billingCycle || '-',
+            r.paymentDueDate || '-',
+            r.totalBalance || '-',
+            r.usedOCR ? 'Yes' : 'No'
+          ])
+        ].map(row => row.join(',')).join('\n');
+
+        const blob = new Blob([csv], { type: 'text/csv' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `credit-card-statements-${Date.now()}.csv`;
+        a.click();
+        URL.revokeObjectURL(url);
+      };
+
+      return (
+        <div className="min-h-screen bg-gradient-to-br from-slate-900 via-purple-900 to-slate-900 p-8">
+          <div className="max-w-7xl mx-auto">
+            {/* Header */}
+            <div className="text-center mb-12 animate-fade-in">
+              <div className="inline-flex items-center justify-center w-20 h-20 bg-gradient-to-br from-purple-500 to-pink-500 rounded-2xl mb-6 shadow-2xl">
+                <span className="text-4xl">💳</span>
+              </div>
+              <h1 className="text-5xl font-bold text-white mb-4 bg-clip-text text-transparent bg-gradient-to-r from-purple-400 to-pink-400">
+                Credit Card Statement Parser
+              </h1>
+              <p className="text-slate-300 text-lg mb-2">
+                Advanced PDF parsing with full OCR support for scanned documents
+              </p>
+              <div className="flex items-center justify-center gap-3 mb-6">
+                <div className="flex items-center gap-2 px-4 py-2 bg-green-500/20 rounded-full border border-green-500/30">
+                  <span className="text-lg">👁️</span>
+                  <span className="text-green-300 text-sm font-medium">Native PDF Text</span>
+                </div>
+                <div className="flex items-center gap-2 px-4 py-2 bg-blue-500/20 rounded-full border border-blue-500/30">
+                  <span className="text-lg">📠</span>
+                  <span className="text-blue-300 text-sm font-medium">OCR for Scanned PDFs</span>
+                </div>
+              </div>
+              <div className="flex flex-wrap justify-center gap-3 mt-4">
+                {SUPPORTED_ISSUERS.map(issuer => (
+                  <span key={issuer} className="px-4 py-2 bg-slate-800/50 backdrop-blur-sm text-purple-300 rounded-full text-sm border border-purple-500/20">
+                    {issuer}
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            {/* Loading Status */}
+            {!tesseractLoaded && (
+              <div className="mb-6 p-4 bg-blue-500/10 border border-blue-500/30 rounded-xl flex items-center gap-3">
+                <span className="text-lg animate-spin">⏳</span>
+                <span className="text-blue-200">Loading OCR engine... Please wait before parsing.</span>
+              </div>
+            )}
+
+            {/* Upload Section */}
+            <div className="bg-slate-800/50 backdrop-blur-xl rounded-3xl shadow-2xl border border-slate-700/50 p-8 mb-8">
+              <label className="block">
+                <div className="border-3 border-dashed border-purple-500/30 rounded-2xl p-12 text-center hover:border-purple-500/60 transition-all cursor-pointer bg-slate-900/30 hover:bg-slate-900/50">
+                  <input
+                    type="file"
+                    multiple
+                    accept=".pdf"
+                    onChange={handleFileUpload}
+                    className="hidden"
+                  />
+                  <span className="text-6xl mx-auto mb-4">📤</span>
+                  <p className="text-xl font-semibold text-white mb-2">
+                    Drop PDF statements here or click to upload
+                  </p>
+                  <p className="text-slate-400 mb-2">
+                    Supports multiple files - Native & Scanned PDFs
+                  </p>
+                  <p className="text-slate-500 text-sm">
+                    Scanned documents automatically processed with Tesseract OCR
+                  </p>
+                </div>
+              </label>
+
+              {/* File List */}
+              {files.length > 0 && (
+                <div className="mt-6 space-y-3">
+                  {files.map((file, index) => (
+                    <div key={index} className="flex items-center justify-between bg-slate-900/50 rounded-xl p-4 border border-slate-700/30">
+                      <div className="flex items-center gap-3">
+                        <span className="text-lg">📄</span>
+                        <span className="text-white font-medium">{file.name}</span>
+                        <span className="text-slate-400 text-sm">
+                          {(file.size / 1024).toFixed(1)} KB
+                        </span>
+                      </div>
+                      <button
+                        onClick={() => removeFile(index)}
+                        className="p-2 hover:bg-red-500/20 rounded-lg transition-colors"
+                      >
+                        <span className="text-lg">🗑️</span>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Progress Display */}
+              {currentProgress && (
+                <div className="mt-4 p-4 bg-blue-500/10 border border-blue-500/30 rounded-xl flex items-center gap-3">
+                  <span className="text-lg animate-spin">⏳</span>
+                  <span className="text-blue-200">{currentProgress}</span>
+                </div>
+              )}
+
+              {/* Parse Button */}
+              <button
+                onClick={handleParse}
+                disabled={parsing || files.length === 0 || !tesseractLoaded}
+                className="w-full mt-6 bg-gradient-to-r from-purple-600 to-pink-600 text-white font-semibold py-4 px-8 rounded-xl hover:from-purple-700 hover:to-pink-700 disabled:opacity-50 disabled:cursor-not-allowed transition-all shadow-lg hover:shadow-purple-500/50 flex items-center justify-center gap-2"
+              >
+                {parsing ? (
+                  <>
+                    <span className="text-lg animate-spin">⏳</span>
+                    Parsing Statements...
+                  </>
+                ) : (
+                  <>
+                    <span className="text-lg">📄</span>
+                    Parse {files.length} Statement{files.length !== 1 ? 's' : ''}
+                  </>
+                )}
+              </button>
+
+              {error && (
+                <div className="mt-4 p-4 bg-red-500/10 border border-red-500/30 rounded-xl flex items-center gap-3">
+                  <span className="text-lg">⚠️</span>
+                  <span className="text-red-200">{error}</span>
+                </div>
+              )}
+            </div>
+
+            {/* Results Section */}
+            {results.length > 0 && (
+              <div className="bg-slate-800/50 backdrop-blur-xl rounded-3xl shadow-2xl border border-slate-700/50 p-8">
+                <div className="flex items-center justify-between mb-6">
+                  <h2 className="text-2xl font-bold text-white flex items-center gap-3">
+                    <span className="text-2xl">✅</span>
+                    Extraction Results
+                  </h2>
+                  <button
+                    onClick={exportResults}
+                    className="flex items-center gap-2 px-6 py-3 bg-green-600 hover:bg-green-700 text-white rounded-xl transition-colors shadow-lg"
+                  >
+                    <span className="text-lg">💾</span>
+                    Export CSV
+                  </button>
+                </div>
+
+                <div className="space-y-6">
+                  {results.map((result, index) => (
+                    <div
+                      key={index}
+                      className={`bg-slate-900/50 rounded-2xl p-6 border ${
+                        result.success
+                          ? 'border-green-500/30'
+                          : 'border-red-500/30'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between mb-4">
+                        <div>
+                          <h3 className="text-lg font-semibold text-white mb-2">
+                            {result.fileName}
+                          </h3>
+                          <div className="flex gap-2">
+                            <span
+                              className={`inline-block px-3 py-1 rounded-full text-sm font-medium ${
+                                result.success
+                                  ? 'bg-green-500/20 text-green-300'
+                                  : 'bg-red-500/20 text-red-300'
+                              }`}
+                            >
+                              {result.success ? 'Parsed Successfully' : 'Parse Failed'}
+                            </span>
+                            {result.usedOCR && (
+                              <span className="inline-block px-3 py-1 rounded-full text-sm font-medium bg-blue-500/20 text-blue-300 flex items-center gap-1">
+                                <span className="text-sm">📠</span>
+                                OCR Used
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      {result.success ? (
+                        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                          <div className="bg-slate-800/50 rounded-xl p-4 border border-slate-700/30">
+                            <div className="flex items-center gap-2 mb-2">
+                              <span className="text-lg">💳</span>
+                              <span className="text-slate-400 text-sm">Issuer</span>
+                            </div>
+                            <p className="text-white font-semibold text-lg">
+                              {result.issuer}
+                            </p>
+                          </div>
+
+                          <div className="bg-slate-800/50 rounded-xl p-4 border border-slate-700/30">
+                            <div className="flex items-center gap-2 mb-2">
+                              <span className="text-lg">💳</span>
+                              <span className="text-slate-400 text-sm">Card Variant</span>
+                            </div>
+                            <p className="text-white font-semibold text-lg">
+                              {result.cardVariant}
+                            </p>
+                          </div>
+
+                          <div className="bg-slate-800/50 rounded-xl p-4 border border-slate-700/30">
+                            <div className="flex items-center gap-2 mb-2">
+                              <span className="text-lg">#️⃣</span>
+                              <span className="text-slate-400 text-sm">Last 4 Digits</span>
+                            </div>
+                            <p className="text-white font-semibold text-lg">
+                              •••• {result.cardLastFour}
+                            </p>
+                          </div>
+
+                          <div className="bg-slate-800/50 rounded-xl p-4 border border-slate-700/30">
+                            <div className="flex items-center gap-2 mb-2">
+                              <span className="text-lg">📅</span>
+                              <span className="text-slate-400 text-sm">Billing Cycle</span>
+                            </div>
+                            <p className="text-white font-semibold">
+                              {result.billingCycle}
+                            </p>
+                          </div>
+
+                          <div className="bg-slate-800/50 rounded-xl p-4 border border-slate-700/30">
+                            <div className="flex items-center gap-2 mb-2">
+                              <span className="text-lg">📅</span>
+                              <span className="text-slate-400 text-sm">Payment Due</span>
+                            </div>
+                            <p className="text-white font-semibold">
+                              {result.paymentDueDate}
+                            </p>
+                          </div>
+
+                          <div className="bg-slate-800/50 rounded-xl p-4 border border-slate-700/30">
+                            <div className="flex items-center gap-2 mb-2">
+                              <span className="text-lg">💲</span>
+                              <span className="text-slate-400 text-sm">Total Balance</span>
+                            </div>
+                            <p className="text-white font-semibold text-lg">
+                              {result.totalBalance}
+                            </p>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="text-red-300">
+                          Error: {result.error || 'Could not parse this statement'}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Info Section */}
+            <div className="mt-8 bg-slate-800/30 backdrop-blur-xl rounded-2xl p-6 border border-slate-700/30">
+              <h3 className="text-lg font-semibold text-white mb-3 flex items-center gap-2">
+                <span className="text-lg">ℹ️</span>
+                Complete Solution - How It Works
+              </h3>
+              <div className="grid md:grid-cols-2 gap-6 text-slate-300">
+                <div>
+                  <h4 className="font-semibold text-white mb-2">Text Extraction</h4>
+                  <ul className="space-y-1 text-sm">
+                    <li>- Uses PDF.js for native PDF text extraction</li>
+                    <li>- Automatic detection of text-based vs scanned PDFs</li>
+                    <li>- Processes up to 3 pages for comprehensive data</li>
+                  </ul>
+                </div>
+                <div>
+                  <h4 className="font-semibold text-white mb-2">OCR Processing</h4>
+                  <ul className="space-y-1 text-sm">
+                    <li>- Tesseract.js for optical character recognition</li>
+                    <li>- Converts PDF pages to high-res images</li>
+                    <li>- Real-time progress tracking</li>
+                  </ul>
+                </div>
+                <div>
+                  <h4 className="font-semibold text-white mb-2">Pattern Matching</h4>
+                  <ul className="space-y-1 text-sm">
+                    <li>- Intelligent regex for 5 major issuers</li>
+                    <li>- Extracts 6 key data points</li>
+                    <li>- Handles various date and currency formats</li>
+                  </ul>
+                </div>
+                <div>
+                  <h4 className="font-semibold text-white mb-2">Export & Analysis</h4>
+                  <ul className="space-y-1 text-sm">
+                    <li>- Multi-file batch processing</li>
+                    <li>- CSV export for further analysis</li>
+                    <li>- Visual success/failure indicators</li>
+                  </ul>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <style jsx>{`
+            @keyframes fade-in {
+              from {
+                opacity: 0;
+                transform: translateY(-10px);
+              }
+              to {
+                opacity: 1;
+                transform: translateY(0);
+              }
+            }
+            .animate-fade-in {
+              animation: fade-in 0.6s ease-out;
+            }
+          `}</style>
+        </div>
+      );
+    };
+
+    // 4. This is the code that actually runs and renders your app
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<CreditCardParser />);
+  </script>
+</body>
+</html>
